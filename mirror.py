@@ -42,10 +42,10 @@ from alpmdb import read_db, unresolved, parse_dep
 REPOS = ["system", "world", "galaxy", "lib32"]
 ARCH = "x86_64"
 UPSTREAMS = [
+    "https://mirror1.artixlinux.org/repos/{repo}/os/{arch}",
     "https://mirrors.dotsrc.org/artix-linux/repos/{repo}/os/{arch}",
     "https://ftp.crifo.org/artix/repos/{repo}/os/{arch}",
     "https://ftp.sh.cvut.cz/artix-linux/{repo}/os/{arch}",
-    "https://artix.arkhost.com/repos/{repo}/os/{arch}",
 ]
 UA = "omartix-mirror (+https://github.com/clutchboi556/omartix-mirror)"
 DB_FILES = ["{r}.db.tar.gz", "{r}.files.tar.gz"]  # .db/.files are aliases of these
@@ -61,7 +61,7 @@ def fetch(url, dest=None, tries=3):
     for n in range(tries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=30) as r:
                 if dest is None:
                     return r.read()
                 with open(dest, "wb") as f:
