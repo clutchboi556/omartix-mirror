@@ -200,17 +200,21 @@ def sync(a):
         return 0
 
     def one(t):
+        """None when uploaded; "UPSTREAM-BAD ..." when every mirror serves the
+        same file and it contradicts upstream's own database (Artix rebuilt a
+        package without a version bump and the db kept the old entry); any
+        other string is a failure that blocks publishing."""
         r, fn, sha, size = t
         with tempfile.TemporaryDirectory(dir=a.tmp) as td:
             p = os.path.join(td, fn)
-            # download: try each upstream until one serves the exact file
-            src, last = None, None
+            src, last, served = None, None, set()
+            errors_seen = False
             for tm in [tmpl] + [u for u in UPSTREAMS if u != tmpl]:
                 base = tm.format(repo=r, arch=ARCH)
                 try:
                     fetch(f"{base}/{fn}", p)
                 except Exception as e:  # noqa: BLE001
-                    last = repr(e)[:160]
+                    last, errors_seen = repr(e)[:160], True
                     continue
                 h = hashlib.sha256()
                 with open(p, "rb") as fh:
@@ -219,8 +223,11 @@ def sync(a):
                 if h.hexdigest() == sha and os.path.getsize(p) == size:
                     src = base
                     break
+                served.add(h.hexdigest())
                 last = f"hash/size mismatch from {base}"
             if src is None:
+                if not errors_seen and len(served) == 1:
+                    return f"UPSTREAM-BAD {r}/{fn}: every mirror serves {served.pop()[:16]}, db says {sha[:16]}"
                 return f"{r}/{fn}: {last}"
             sig = None
             try:
@@ -250,15 +257,24 @@ def sync(a):
         ex.shutdown(wait=True, cancel_futures=True)  # stop queued work, then re-raise
         raise
     ex.shutdown()
+    upstream_bad = [e for e in errors if e.startswith("UPSTREAM-BAD ")]
+    errors = [e for e in errors if not e.startswith("UPSTREAM-BAD ")]
     if errors:
         # mirrors sometimes throttle after a long run: one slow, serial retry
         failed = {e.split(": ", 1)[0] for e in errors}
         retry = [t for t in todo if f"{t[0]}/{t[1]}" in failed]
         log(f"retrying {len(retry)} failed packages one at a time")
         time.sleep(30)
-        errors = [e for e in map(one, retry) if e]
+        again = [e for e in map(one, retry) if e]
+        upstream_bad += [e for e in again if e.startswith("UPSTREAM-BAD ")]
+        errors = [e for e in again if not e.startswith("UPSTREAM-BAD ")]
         for e in errors:
             log("FAIL again", e)
+    upstream_bad.sort()
+    for e in upstream_bad:
+        log("skip", e)
+    if len(upstream_bad) > a.max_upstream_bad:
+        errors.append(f"{len(upstream_bad)} upstream-inconsistent files > --max-upstream-bad {a.max_upstream_bad}")
     if errors:
         log(f"{len(errors)} packages failed; databases NOT published")
         return 1
@@ -272,7 +288,8 @@ def sync(a):
     state = {"id": sid, "time": now(), "upstream": tmpl.split("/{repo}")[0],
              "db_sha256": cand_hash, "unresolved": sorted(bad_now),
              "packages": sum(len(p) for p in parsed.values()),
-             "accepted_new_unresolved": new_bad if a.accept else []}
+             "accepted_new_unresolved": new_bad if a.accept else [],
+             "upstream_bad_files": upstream_bad}
     blob = json.dumps(state, indent=1).encode()
     st.put(f"state/snapshots/{sid}/state.json", blob, ctype="application/json")
     st.put("state/current.json", blob, ctype="application/json")
@@ -282,7 +299,8 @@ def sync(a):
     st.delete(["state/held.json"])
     log("PUBLISHED snapshot", sid)
     summary(f"**Published** `{sid}` from {state['upstream']}: {len(todo)} new packages "
-            f"({total / 1e9:.1f} GB), {state['packages']} total.")
+            f"({total / 1e9:.1f} GB), {state['packages']} total." +
+            (f" {len(upstream_bad)} files skipped: upstream serves a different build than its db lists." if upstream_bad else ""))
     return 0
 
 
@@ -372,6 +390,8 @@ def main():
     s.add_argument("--accept", action="store_true", help="publish despite new unresolved deps / bootstrap")
     s.add_argument("--max-new", type=int)
     s.add_argument("--stale-days", type=int, default=2)
+    s.add_argument("--max-upstream-bad", type=int, default=50,
+                   help="publish anyway if at most this many files contradict upstream's own db")
     s.add_argument("--jobs", type=int, default=16)
     s.add_argument("--tmp", default=None)
     g = sub.add_parser("gc")
