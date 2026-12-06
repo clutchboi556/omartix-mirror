@@ -5,20 +5,29 @@ on:
     - cron: "41 6 * * 0"
   workflow_dispatch:
     inputs:
+      arch:
+        description: "Which mirror"
+        type: choice
+        options: [both, x86_64, aarch64]
+        default: both
       dry_run:
         description: "Only report what would be deleted"
         type: boolean
         default: true
-
-concurrency:
-  group: mirror
-  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   gc:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON((inputs.arch == 'x86_64' && '["x86_64"]') || (inputs.arch == 'aarch64' && '["aarch64"]') || '["x86_64","aarch64"]') }}
+    # never two runs on one architecture at once; a queued one waits
+    concurrency:
+      group: ${{ matrix.arch == 'x86_64' && 'mirror' || format('mirror-{0}', matrix.arch) }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     env:
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -32,4 +41,4 @@ jobs:
           python-version: "3.12"
       - run: pip install --quiet boto3
       # scheduled runs delete; manual runs default to a dry run
-      - run: python mirror.py gc ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '--dry-run' || '' }}
+      - run: python mirror.py --arch ${{ matrix.arch }} gc ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '--dry-run' || '' }}

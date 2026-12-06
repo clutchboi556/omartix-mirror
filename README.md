@@ -1,7 +1,8 @@
 # omartix-mirror
 
 A gated copy of the Artix Linux x86_64 repositories (`system`, `world`,
-`galaxy`, `lib32`) for omartix, served from Cloudflare R2.
+`galaxy`, `lib32`) and the Armtix aarch64 repositories (`system`, `world`,
+`galaxy`, `armtix`) for omartix, served from Cloudflare R2.
 
 Artix mirrors occasionally publish a half-finished rebuild: on 2026-12-05
 `libffi` 3.8.3 landed while `lib32-libffi` still required 3.8.2, and every
@@ -10,17 +11,24 @@ databases is consistent.
 
 ## How it works
 
-Every 4 hours (`.github/workflows/sync.yml`) `mirror.py sync`:
+Every 4 hours (`.github/workflows/sync.yml`) `mirror.py sync` runs once per
+architecture. Each has its own upstreams, snapshot and gate baseline, so a bad
+push on one side holds only that side.
 
-1. Downloads all four databases from one upstream Artix mirror.
+1. Downloads all four databases from one upstream mirror (Artix for x86_64,
+   Armtix for aarch64).
 2. **Gate:** checks that every dependency of every package resolves within
    that set. Upstream always carries a few dozen broken dependencies in
    obscure packages, so the rule is *no new breakage compared with the
    published snapshot*. If there is, the run is held (a warning; an error
    after 2 days) and the published snapshot stays.
 3. Uploads every new package and signature, each verified against the
-   sha256 and size in the database. Packages are signed by Artix and pacman
-   checks those signatures, so the mirror cannot alter them.
+   sha256 and size in the database. x86_64 packages are signed by Artix and
+   pacman checks those signatures, so the mirror cannot alter them.
+   **Armtix signs nothing** (no package or database signatures; boxes use
+   `SigLevel = Never` for its repos), so on aarch64 the sha256 check against
+   upstream's database is the only check, and whoever can write to the bucket
+   can change what aarch64 boxes install.
 4. Only then replaces the live databases, and records the snapshot.
 
 Weekly `gc` deletes packages that no recent snapshot needs.
@@ -31,7 +39,13 @@ Weekly `gc` deletes packages that no recent snapshot needs.
 Server = https://mirror.omartix.org/artix/$repo/os/$arch
 ```
 
+The same line serves both architectures.
+
 ## Operate
+
+Every command takes `--arch x86_64` (the default) or `--arch aarch64`; in CI
+pick it with the `arch` input (scheduled runs do both). `accept` needs a single
+architecture.
 
 ```
 mirror.py status
@@ -45,8 +59,9 @@ Needs `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` (repo secrets
 in CI) and `pip install boto3`. Bucket layout:
 
 ```
-artix/<repo>/os/x86_64/           live databases + packages (what pacman reads)
-state/current.json                published snapshot, gate baseline
-state/held.json                   why the last run was held, if it was
-state/snapshots/<id>/             databases + state of each snapshot (rollback)
+artix/<repo>/os/<arch>/           live databases + packages (what pacman reads)
+state/current.json                x86_64: published snapshot, gate baseline
+state/held.json                   x86_64: why the last run was held, if it was
+state/snapshots/<id>/             x86_64: databases + state of each snapshot (rollback)
+state/aarch64/...                 the same for aarch64
 ```
