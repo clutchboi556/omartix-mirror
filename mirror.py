@@ -251,6 +251,15 @@ def sync(a):
         raise
     ex.shutdown()
     if errors:
+        # mirrors sometimes throttle after a long run: one slow, serial retry
+        failed = {e.split(": ", 1)[0] for e in errors}
+        retry = [t for t in todo if f"{t[0]}/{t[1]}" in failed]
+        log(f"retrying {len(retry)} failed packages one at a time")
+        time.sleep(30)
+        errors = [e for e in map(one, retry) if e]
+        for e in errors:
+            log("FAIL again", e)
+    if errors:
         log(f"{len(errors)} packages failed; databases NOT published")
         return 1
 
