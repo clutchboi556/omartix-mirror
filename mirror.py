@@ -264,7 +264,9 @@ def sync(a):
              "db_sha256": cand_hash, "unresolved": sorted(bad_now),
              "packages": sum(len(p) for p in parsed.values()),
              "accepted_new_unresolved": new_bad if a.accept else []}
-    st.put("state/current.json", json.dumps(state, indent=1).encode(), ctype="application/json")
+    blob = json.dumps(state, indent=1).encode()
+    st.put(f"state/snapshots/{sid}/state.json", blob, ctype="application/json")
+    st.put("state/current.json", blob, ctype="application/json")
     hist = json.loads(st.get("state/history.json") or "[]")
     hist.append({"id": sid, "time": state["time"], "db_sha256": cand_hash})
     st.put("state/history.json", json.dumps(hist, indent=1).encode(), ctype="application/json")
@@ -289,9 +291,12 @@ def publish_dbs(st, sid):
 
 def rollback(a):
     st = Store(a.prefix)
+    snap = st.get(f"state/snapshots/{a.snapshot}/state.json")
+    if snap is None:
+        sys.exit(f"no state for snapshot {a.snapshot}")
     publish_dbs(st, a.snapshot)
-    cur = json.loads(st.get("state/current.json"))
-    cur.update(id=a.snapshot, rolled_back_at=now())
+    cur = json.loads(snap)
+    cur["rolled_back_at"] = now()
     st.put("state/current.json", json.dumps(cur, indent=1).encode(), ctype="application/json")
     log("live databases now from snapshot", a.snapshot,
         "(the next sync compares upstream against this one)")
