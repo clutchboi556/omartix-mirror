@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""omartix-mirror: a gated copy of Artix x86_64 on Cloudflare R2.
+
+    mirror.py sync [--dry-run] [--accept] [--prefix P] [--max-new N]
+    mirror.py gc [--keep 3] [--grace-days 7] [--dry-run]
+    mirror.py rollback SNAPSHOT_ID
+    mirror.py status
+
+sync:
+  1. Fetch the four repo databases (system world galaxy lib32) from the first
+     upstream mirror that serves all of them, so they are one consistent set.
+  2. GATE: every dependency must resolve inside that set. Upstream always has a
+     few dozen broken deps in obscure packages, so the rule is: hold back if
+     the candidate breaks anything that the published snapshot did not
+     (e.g. libffi bumped but lib32-libffi still pinned to the old version).
+  3. Upload every package (and .sig) the candidate lists that R2 lacks, each
+     checked against the sha256 and size in the database.
+  4. Only then publish the databases: a copy under state/snapshots/<id>/ and
+     the live ones that pacman reads, plus state/current.json.
+
+Packages live once, beside the live databases, so pacman's ordinary
+Server = https://<host>/artix/$repo/os/$arch works. Old packages stay until gc
+finds them unreferenced by the last --keep snapshots (rollback needs them).
+
+Credentials from the environment: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY,
+R2_ENDPOINT, R2_BUCKET.
+"""
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+from alpmdb import read_db, unresolved, parse_dep
+
+REPOS = ["system", "world", "galaxy", "lib32"]
+ARCH = "x86_64"
+UPSTREAMS = [
+    "https://mirrors.dotsrc.org/artix-linux/repos/{repo}/os/{arch}",
+    "https://ftp.crifo.org/artix/repos/{repo}/os/{arch}",
+    "https://ftp.sh.cvut.cz/artix-linux/{repo}/os/{arch}",
+    "https://artix.arkhost.com/repos/{repo}/os/{arch}",
+]
+UA = "omartix-mirror (+https://github.com/clutchboi556/omartix-mirror)"
+DB_FILES = ["{r}.db.tar.gz", "{r}.files.tar.gz"]  # .db/.files are aliases of these
+CACHE_PKG = "public, max-age=31536000, immutable"
+CACHE_DB = "no-cache"
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def fetch(url, dest=None, tries=3):
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                if dest is None:
+                    return r.read()
+                with open(dest, "wb") as f:
+                    while chunk := r.read(1 << 20):
+                        f.write(chunk)
+                return dest
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise
+            err = e
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            err = e
+        time.sleep(5 * (n + 1))
+    raise err
+
+
+class Store:
+    def __init__(self, prefix):
+        import boto3
+        from botocore.config import Config
+        self.s3 = boto3.client(
+            "s3", endpoint_url=os.environ["R2_ENDPOINT"], region_name="auto",
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            config=Config(retries={"max_attempts": 8, "mode": "adaptive"},
+                          max_pool_connections=32))
+        self.bucket = os.environ.get("R2_BUCKET", "omartix-mirror")
+        self.prefix = prefix
+
+    def k(self, key):
+        return self.prefix + key
+
+    def list(self, sub):
+        out = {}
+        for page in self.s3.get_paginator("list_objects_v2").paginate(
+                Bucket=self.bucket, Prefix=self.k(sub)):
+            for o in page.get("Contents", []):
+                out[o["Key"][len(self.prefix):]] = o
+        return out
+
+    def get(self, key):
+        try:
+            return self.s3.get_object(Bucket=self.bucket, Key=self.k(key))["Body"].read()
+        except self.s3.exceptions.NoSuchKey:
+            return None
+
+    def put(self, key, data, cache=CACHE_DB, ctype="application/octet-stream"):
+        self.s3.put_object(Bucket=self.bucket, Key=self.k(key), Body=data,
+                           CacheControl=cache, ContentType=ctype)
+
+    def upload(self, key, path, cache=CACHE_PKG):
+        self.s3.upload_file(path, self.bucket, self.k(key),
+                            ExtraArgs={"CacheControl": cache,
+                                       "ContentType": "application/octet-stream"})
+
+    def delete(self, keys):
+        keys = list(keys)
+        for i in range(0, len(keys), 1000):
+            self.s3.delete_objects(Bucket=self.bucket, Delete={
+                "Objects": [{"Key": self.k(x)} for x in keys[i:i + 1000]], "Quiet": True})
+
+
+def live_dir(repo):
+    return f"artix/{repo}/os/{ARCH}/"
+
+
+def get_candidate():
+    """Databases from the first upstream that serves all repos."""
+    for tmpl in UPSTREAMS:
+        try:
+            dbs = {}
+            for r in REPOS:
+                base = tmpl.format(repo=r, arch=ARCH)
+                dbs[r] = {f.format(r=r): fetch(f"{base}/{f.format(r=r)}") for f in DB_FILES}
+            log("upstream", tmpl.split("/{repo}")[0])
+            return tmpl, dbs
+        except Exception as e:  # noqa: BLE001 - any failure: try the next mirror
+            log("upstream failed", tmpl.split("/{repo}")[0], repr(e)[:120])
+    sys.exit("no upstream mirror served every database")
+
+
+def broken_keys(parsed):
+    # Compare by dependency NAME so a still-broken dep whose version string
+    # moved (gstreamer=1.28.7-2 -> =1.28.8-1) does not count as new breakage.
+    return {(r, p, parse_dep(d)[0]) for r, p, d in unresolved(parsed)}
+
+
+def sync(a):
+    st = Store(a.prefix)
+    tmpl, dbs = get_candidate()
+    parsed = {r: read_db(dbs[r][f"{r}.db.tar.gz"]) for r in REPOS}
+    cand_hash = {r: hashlib.sha256(dbs[r][f"{r}.db.tar.gz"]).hexdigest() for r in REPOS}
+
+    cur = json.loads(st.get("state/current.json") or "null")
+    if cur and cur["db_sha256"] == cand_hash:
+        log("no upstream change since snapshot", cur["id"])
+        return 0
+
+    bad_now = broken_keys(parsed)
+    bad_before = {tuple(x) for x in cur["unresolved"]} if cur else set()
+    new_bad = sorted(bad_now - bad_before)
+    log(f"gate: {len(bad_now)} unresolved deps upstream, {len(new_bad)} new vs published")
+    for x in new_bad[:50]:
+        log("  NEW", "/".join(x[:2]), "needs", x[2])
+    if cur is None and not a.accept and not a.dry_run:
+        log("no published snapshot yet: rerun with --accept to bootstrap with this baseline")
+        return 2
+    if new_bad and cur is not None and not a.accept:
+        held = {"time": now(), "new_unresolved": new_bad, "db_sha256": cand_hash}
+        if not a.dry_run:
+            st.put("state/held.json", json.dumps(held, indent=1).encode(), ctype="application/json")
+        age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(cur["time"])
+        log("HELD: published snapshot stays", cur["id"], f"(published {age.days}d {age.seconds // 3600}h ago)")
+        summary(f"**Held**: upstream would add {len(new_bad)} unresolved dependencies; "
+                f"snapshot `{cur['id']}` stays published.\n\n" +
+                "\n".join(f"- `{x[0]}/{x[1]}` needs `{x[2]}`" for x in new_bad[:50]))
+        if age > dt.timedelta(days=a.stale_days):
+            print(f"::error::mirror held for over {a.stale_days} days; look at state/held.json")
+            return 3
+        print(f"::warning::held: {len(new_bad)} new unresolved deps upstream (see summary)")
+        return 0
+
+    # ---- packages -------------------------------------------------------------
+    have = {k for r in REPOS for k in st.list(live_dir(r))}
+    todo = []  # (repo, filename, sha256, size)
+    for r in REPOS:
+        for f in parsed[r].values():
+            fn = f["FILENAME"][0]
+            if live_dir(r) + fn not in have:
+                todo.append((r, fn, f["SHA256SUM"][0], int(f["CSIZE"][0])))
+    total = sum(t[3] for t in todo)
+    log(f"packages to upload: {len(todo)} ({total / 1e9:.1f} GB)")
+    if a.max_new is not None and len(todo) > a.max_new:
+        sys.exit(f"refusing: {len(todo)} new packages > --max-new {a.max_new}")
+    if a.dry_run:
+        return 0
+
+    def one(t):
+        r, fn, sha, size = t
+        with tempfile.TemporaryDirectory(dir=a.tmp) as td:
+            p = os.path.join(td, fn)
+            # download: try each upstream until one serves the exact file
+            src, last = None, None
+            for tm in [tmpl] + [u for u in UPSTREAMS if u != tmpl]:
+                base = tm.format(repo=r, arch=ARCH)
+                try:
+                    fetch(f"{base}/{fn}", p)
+                except Exception as e:  # noqa: BLE001
+                    last = repr(e)[:160]
+                    continue
+                h = hashlib.sha256()
+                with open(p, "rb") as fh:
+                    while chunk := fh.read(1 << 20):
+                        h.update(chunk)
+                if h.hexdigest() == sha and os.path.getsize(p) == size:
+                    src = base
+                    break
+                last = f"hash/size mismatch from {base}"
+            if src is None:
+                return f"{r}/{fn}: {last}"
+            sig = None
+            try:
+                sig = fetch(f"{src}/{fn}.sig")
+            except urllib.error.HTTPError:
+                pass
+            # upload errors are ours (credentials, R2), not the mirror's: raise.
+            # .sig first: a package must never be visible without its signature
+            if sig is not None:
+                st.put(live_dir(r) + fn + ".sig", sig, cache=CACHE_PKG)
+            st.upload(live_dir(r) + fn, p)
+            return None
+
+    done = 0
+    errors = []
+    ex = cf.ThreadPoolExecutor(a.jobs)
+    try:
+        results = ex.map(one, todo)
+        for err in results:
+            done += 1
+            if err:
+                errors.append(err)
+                log("FAIL", err)
+            if done % 200 == 0:
+                log(f"  {done}/{len(todo)}")
+    except BaseException:
+        ex.shutdown(wait=True, cancel_futures=True)  # stop queued work, then re-raise
+        raise
+    ex.shutdown()
+    if errors:
+        log(f"{len(errors)} packages failed; databases NOT published")
+        return 1
+
+    # ---- databases ------------------------------------------------------------
+    sid = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for r in REPOS:
+        for name, data in dbs[r].items():
+            st.put(f"state/snapshots/{sid}/{r}/{name}", data)
+    publish_dbs(st, sid)
+    state = {"id": sid, "time": now(), "upstream": tmpl.split("/{repo}")[0],
+             "db_sha256": cand_hash, "unresolved": sorted(bad_now),
+             "packages": sum(len(p) for p in parsed.values()),
+             "accepted_new_unresolved": new_bad if a.accept else []}
+    st.put("state/current.json", json.dumps(state, indent=1).encode(), ctype="application/json")
+    hist = json.loads(st.get("state/history.json") or "[]")
+    hist.append({"id": sid, "time": state["time"], "db_sha256": cand_hash})
+    st.put("state/history.json", json.dumps(hist, indent=1).encode(), ctype="application/json")
+    st.delete(["state/held.json"])
+    log("PUBLISHED snapshot", sid)
+    summary(f"**Published** `{sid}` from {state['upstream']}: {len(todo)} new packages "
+            f"({total / 1e9:.1f} GB), {state['packages']} total.")
+    return 0
+
+
+def publish_dbs(st, sid):
+    """Copy a snapshot's databases to the live paths (and the .db/.files aliases)."""
+    for r in REPOS:
+        for name in [x.format(r=r) for x in DB_FILES]:
+            data = st.get(f"state/snapshots/{sid}/{r}/{name}")
+            if data is None:
+                sys.exit(f"snapshot {sid} lacks {r}/{name}")
+            alias = name.removesuffix(".tar.gz")
+            for key in (name, alias):
+                st.put(live_dir(r) + key, data)
+
+
+def rollback(a):
+    st = Store(a.prefix)
+    publish_dbs(st, a.snapshot)
+    cur = json.loads(st.get("state/current.json"))
+    cur.update(id=a.snapshot, rolled_back_at=now())
+    st.put("state/current.json", json.dumps(cur, indent=1).encode(), ctype="application/json")
+    log("live databases now from snapshot", a.snapshot,
+        "(the next sync compares upstream against this one)")
+
+
+def gc(a):
+    st = Store(a.prefix)
+    hist = json.loads(st.get("state/history.json") or "[]")
+    keep_ids = [h["id"] for h in hist[-a.keep:]]
+    cur = json.loads(st.get("state/current.json") or "null")
+    if cur and cur["id"] not in keep_ids:
+        keep_ids.append(cur["id"])
+    keep = set()
+    for sid in keep_ids:
+        for r in REPOS:
+            data = st.get(f"state/snapshots/{sid}/{r}/{r}.db.tar.gz")
+            if data is None:
+                sys.exit(f"snapshot {sid} lacks {r}.db; refusing to gc")
+            for f in read_db(data).values():
+                keep.add(live_dir(r) + f["FILENAME"][0])
+                keep.add(live_dir(r) + f["FILENAME"][0] + ".sig")
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=a.grace_days)
+    dbnames = {live_dir(r) + x.format(r=r).removesuffix(s)
+               for r in REPOS for x in DB_FILES for s in ("", ".tar.gz")}
+    drop = [k for r in REPOS for k, o in st.list(live_dir(r)).items()
+            if k not in keep and k not in dbnames and o["LastModified"] < cutoff]
+    gone = sum(o["Size"] for r in REPOS for k, o in st.list(live_dir(r)).items() if k in set(drop))
+    log(f"gc: keeping snapshots {keep_ids}; deleting {len(drop)} files ({gone / 1e9:.1f} GB)")
+    old_snaps = [h["id"] for h in hist[:-a.keep] if h["id"] not in keep_ids]
+    if not a.dry_run:
+        st.delete(drop)
+        for sid in old_snaps:
+            st.delete(st.list(f"state/snapshots/{sid}/"))
+    return 0
+
+
+def status(a):
+    st = Store(a.prefix)
+    for name in ("current", "held"):
+        d = json.loads(st.get(f"state/{name}.json") or "null")
+        if d:
+            d.pop("unresolved", None)
+        print(name, json.dumps(d, indent=1))
+
+
+def summary(md):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as f:
+            f.write(md + "\n")
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prefix", default="", help="key prefix in the bucket (tests)")
+    ap.add_argument("--repos", default=",".join(REPOS), help="subset, for tests only")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("sync")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--accept", action="store_true", help="publish despite new unresolved deps / bootstrap")
+    s.add_argument("--max-new", type=int)
+    s.add_argument("--stale-days", type=int, default=2)
+    s.add_argument("--jobs", type=int, default=16)
+    s.add_argument("--tmp", default=None)
+    g = sub.add_parser("gc")
+    g.add_argument("--keep", type=int, default=3)
+    g.add_argument("--grace-days", type=int, default=7)
+    g.add_argument("--dry-run", action="store_true")
+    r = sub.add_parser("rollback")
+    r.add_argument("snapshot")
+    sub.add_parser("status")
+    a = ap.parse_args()
+    REPOS[:] = a.repos.split(",")
+    return {"sync": sync, "gc": gc, "rollback": rollback, "status": status}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
