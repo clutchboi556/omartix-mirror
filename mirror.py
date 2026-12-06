@@ -200,21 +200,26 @@ def sync(a):
         return 0
 
     def one(t):
-        """None when uploaded; "UPSTREAM-BAD ..." when every mirror serves the
-        same file and it contradicts upstream's own database (Artix rebuilt a
-        package without a version bump and the db kept the old entry); any
-        other string is a failure that blocks publishing."""
+        """None when uploaded; "UPSTREAM-BAD ..." when every mirror gives the
+        same wrong answer: the same file contradicting upstream's own database
+        (Artix rebuilt without a version bump and the db kept the old entry),
+        or 404 for a file the database lists. Any other string is a failure
+        that blocks publishing (timeouts, mirrors disagreeing)."""
         r, fn, sha, size = t
         with tempfile.TemporaryDirectory(dir=a.tmp) as td:
             p = os.path.join(td, fn)
-            src, last, served = None, None, set()
-            errors_seen = False
+            src, last, outcomes = None, None, set()  # per mirror: ("served", hash) / ("missing",) / ("error",)
             for tm in [tmpl] + [u for u in UPSTREAMS if u != tmpl]:
                 base = tm.format(repo=r, arch=ARCH)
                 try:
                     fetch(f"{base}/{fn}", p)
+                except urllib.error.HTTPError as e:
+                    last = repr(e)[:160]
+                    outcomes.add(("missing",) if e.code == 404 else ("error",))
+                    continue
                 except Exception as e:  # noqa: BLE001
-                    last, errors_seen = repr(e)[:160], True
+                    last = repr(e)[:160]
+                    outcomes.add(("error",))
                     continue
                 h = hashlib.sha256()
                 with open(p, "rb") as fh:
@@ -223,11 +228,16 @@ def sync(a):
                 if h.hexdigest() == sha and os.path.getsize(p) == size:
                     src = base
                     break
-                served.add(h.hexdigest())
+                outcomes.add(("served", h.hexdigest()))
                 last = f"hash/size mismatch from {base}"
             if src is None:
-                if not errors_seen and len(served) == 1:
-                    return f"UPSTREAM-BAD {r}/{fn}: every mirror serves {served.pop()[:16]}, db says {sha[:16]}"
+                # every mirror agrees on the same wrong answer: upstream's bug
+                if len(outcomes) == 1:
+                    (o,) = outcomes
+                    if o[0] == "served":
+                        return f"UPSTREAM-BAD {r}/{fn}: every mirror serves {o[1][:16]}, db says {sha[:16]}"
+                    if o[0] == "missing":
+                        return f"UPSTREAM-BAD {r}/{fn}: listed in the db, missing (404) on every mirror"
                 return f"{r}/{fn}: {last}"
             sig = None
             try:
