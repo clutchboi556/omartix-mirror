@@ -75,22 +75,46 @@ def parse_dep(s):
     return m.group(1), m.group(2), m.group(3)
 
 
-def read_db(data):
-    """{name: {field: [values]}} from a .db (tar, any compression)."""
-    pkgs = {}
+def read_db_raw(data):
+    """{name: (fields, [(TarInfo, bytes or None)])} from a .db or .files
+    (tar, any compression): each package's parsed desc plus every member of
+    its directory, so a database can be rebuilt from a mix of packages."""
+    groups, descs = {}, {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as t:
         for m in t:
-            if not m.name.endswith("/desc"):
-                continue
-            fields, key = {}, None
-            for line in t.extractfile(m).read().decode().splitlines():
-                if line.startswith("%") and line.endswith("%"):
-                    key = line[1:-1]
-                    fields[key] = []
-                elif line and key:
-                    fields[key].append(line)
-            pkgs[fields["NAME"][0]] = fields
-    return pkgs
+            top = m.name.split("/", 1)[0]
+            body = t.extractfile(m).read() if m.isfile() else None
+            groups.setdefault(top, []).append((m, body))
+            if m.name.endswith("/desc"):
+                descs[top] = _parse_desc(body)
+    return {f["NAME"][0]: (f, groups[top]) for top, f in descs.items()}
+
+
+def _parse_desc(body):
+    fields, key = {}, None
+    for line in body.decode().splitlines():
+        if line.startswith("%") and line.endswith("%"):
+            key = line[1:-1]
+            fields[key] = []
+        elif line and key:
+            fields[key].append(line)
+    return fields
+
+
+def read_db(data):
+    """{name: {field: [values]}} from a .db (tar, any compression)."""
+    return {n: f for n, (f, _) in read_db_raw(data).items()}
+
+
+def write_db(entries, comp):
+    """A database from read_db_raw-style entries: {name: (fields, members)}.
+    comp: "gz" or "xz". Members keep their metadata; order is by name."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:" + comp, format=tarfile.GNU_FORMAT) as t:
+        for name in sorted(entries):
+            for m, body in entries[name][1]:
+                t.addfile(m, io.BytesIO(body) if body is not None else None)
+    return buf.getvalue()
 
 
 def _satisfies(ver, op, want):
@@ -102,21 +126,32 @@ def _satisfies(ver, op, want):
     return {"=": c == 0, ">=": c >= 0, "<=": c <= 0, ">": c > 0, "<": c < 0}[op]
 
 
+def provider_index(repos):
+    """dep name -> [(package name, version or None)] over every repo."""
+    index = {}
+    for pkgs in repos.values():
+        for name, f in pkgs.items():
+            index.setdefault(name, []).append((name, f["VERSION"][0]))
+            for p in f.get("PROVIDES", []):
+                n, op, v = parse_dep(p)
+                index.setdefault(n, []).append((name, v if op == "=" else None))
+    return index
+
+
+def satisfiers(index, dep):
+    """Names of the packages in provider_index that satisfy dep."""
+    n, op, v = parse_dep(dep)
+    return {pkg for pkg, have in index.get(n, []) if _satisfies(have, op, v)}
+
+
 def unresolved(repos):
     """repos: {repo: {name: fields}}. Returns {(repo, pkg, dep-string)} that
     nothing in any of the repos satisfies."""
-    index = {}  # name -> [version or None]
-    for pkgs in repos.values():
-        for name, f in pkgs.items():
-            index.setdefault(name, []).append(f["VERSION"][0])
-            for p in f.get("PROVIDES", []):
-                n, op, v = parse_dep(p)
-                index.setdefault(n, []).append(v if op == "=" else None)
+    index = provider_index(repos)
     bad = set()
     for repo, pkgs in repos.items():
         for name, f in pkgs.items():
             for d in f.get("DEPENDS", []):
-                n, op, v = parse_dep(d)
-                if not any(_satisfies(have, op, v) for have in index.get(n, [])):
+                if not satisfiers(index, d):
                     bad.add((repo, name, d))
     return bad

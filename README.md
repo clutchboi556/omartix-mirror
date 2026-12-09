@@ -17,11 +17,22 @@ push on one side holds only that side.
 
 1. Downloads all four databases from one upstream mirror (Artix for x86_64,
    Armtix for aarch64).
-2. **Gate:** checks that every dependency of every package resolves within
-   that set. Upstream always carries a few dozen broken dependencies in
-   obscure packages, so the rule is *no new breakage compared with the
-   published snapshot*. If there is, the run is held (a warning; an error
-   after 2 days) and the published snapshot stays.
+2. **Per-package migration** (`migrate.py`): checks that every dependency of
+   every package resolves, the way Debian moves packages from unstable to
+   testing. Every package moves to its new version unless moving it leaves a
+   dependency unsatisfied that the published snapshot satisfied. Then it and
+   everything built from the same pkgbase stay at the published version
+   (*held*), along with anything that must move with them. Example: protobuf
+   bumps its soname and libphonenumber has not been rebuilt yet. protobuf and
+   the packages already rebuilt against it stay at their published versions,
+   and everything else moves. Once libphonenumber is rebuilt, the whole group
+   moves in the next run. Upstream always carries a few dozen broken
+   dependencies in obscure packages; those are carried as they are, so the
+   rule is *no new breakage compared with the published snapshot*. With
+   nothing held, upstream's databases are published byte for byte; otherwise
+   the databases (`.db` and `.files`) are rebuilt from both sides. A group
+   held longer than 2 days fails the run (`::error::`) after it publishes.
+   `state/held.json` lists the held groups and why (`partial: true`).
 3. Uploads every new package and signature, each verified against the
    sha256 and size in the database. x86_64 packages are signed by Artix and
    pacman checks those signatures, so the mirror cannot alter them.
@@ -50,18 +61,18 @@ architecture.
 ```
 mirror.py status
 mirror.py sync --dry-run            # gate + plan, uploads nothing
-mirror.py sync --accept             # publish despite new breakage (or bootstrap)
+mirror.py sync --accept             # publish upstream as is, breakage and all (or bootstrap)
 mirror.py rollback SNAPSHOT_ID      # live databases back to an earlier snapshot
 mirror.py gc --dry-run
 ```
 
 Needs `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` (repo secrets
-in CI) and `pip install boto3`. Bucket layout:
+in CI) and `pip install boto3`. Tests: `python -m unittest discover -s tests`. Bucket layout:
 
 ```
 artix/<repo>/os/<arch>/           live databases + packages (what pacman reads)
 state/current.json                x86_64: published snapshot, gate baseline
-state/held.json                   x86_64: why the last run was held, if it was
+state/held.json                   x86_64: package groups held at the published version, and why
 state/snapshots/<id>/             x86_64: databases + state of each snapshot (rollback)
 state/aarch64/...                 the same for aarch64
 ```

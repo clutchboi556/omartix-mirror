@@ -15,10 +15,11 @@ sync:
   1. Fetch the repo databases (x86_64: system world galaxy lib32; aarch64:
      system world galaxy armtix) from the first upstream mirror that serves
      all of them, so they are one consistent set.
-  2. GATE: every dependency must resolve inside that set. Upstream always has a
-     few dozen broken deps in obscure packages, so the rule is: hold back if
-     the candidate breaks anything that the published snapshot did not
-     (e.g. libffi bumped but lib32-libffi still pinned to the old version).
+  2. MIGRATE (migrate.py): every package moves to the new version unless that
+     leaves a dependency unsatisfied that the published snapshot satisfied;
+     those (and what must move with them) stay at the published version.
+     Upstream's long-standing breakage is carried as it is. Nothing held:
+     upstream's databases are published verbatim; otherwise rebuilt from both.
   3. Upload every package (and .sig) the candidate lists that R2 lacks, each
      checked against the sha256 and size in the database.
   4. Only then publish the databases: a copy under <state>/snapshots/<id>/ and
@@ -43,7 +44,8 @@ import time
 import urllib.error
 import urllib.request
 
-from alpmdb import read_db, unresolved, parse_dep
+import migrate
+from alpmdb import read_db, read_db_raw, write_db, unresolved, parse_dep
 
 ARCHES = {
     "x86_64": {
@@ -205,35 +207,61 @@ def sync(a):
         log("no upstream change since snapshot", cur["id"])
         return 0
 
-    bad_now = broken_keys(parsed)
     bad_before = {tuple(x) for x in cur["unresolved"]} if cur else set()
-    new_bad = sorted(bad_now - bad_before)
-    log(f"gate: {len(bad_now)} unresolved deps upstream, {len(new_bad)} new vs published")
-    for x in new_bad[:50]:
+    upstream_new = sorted(broken_keys(parsed) - bad_before)
+    log(f"upstream as is: {len(upstream_new)} new unresolved deps vs published")
+    for x in upstream_new[:50]:
         log("  NEW", "/".join(x[:2]), "needs", x[2])
     if cur is None and not a.accept and not a.dry_run:
         log("no published snapshot yet: rerun with --accept to bootstrap with this baseline")
         return 2
-    if new_bad and cur is not None and not a.accept:
-        held = {"time": now(), "new_unresolved": new_bad, "db_sha256": cand_hash}
-        if not a.dry_run:
-            st.put(STATE + "held.json", json.dumps(held, indent=1).encode(), ctype="application/json")
-        age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(cur["time"])
-        log("HELD: published snapshot stays", cur["id"], f"(published {age.days}d {age.seconds // 3600}h ago)")
-        summary(f"**Held** ({ARCH}): upstream would add {len(new_bad)} unresolved dependencies; "
-                f"snapshot `{cur['id']}` stays published.\n\n" +
-                "\n".join(f"- `{x[0]}/{x[1]}` needs `{x[2]}`" for x in new_bad[:50]))
-        if age > dt.timedelta(days=a.stale_days):
-            print(f"::error::mirror held for over {a.stale_days} days; look at {STATE}held.json")
-            return 3
-        print(f"::warning::held: {len(new_bad)} new unresolved deps upstream (see summary)")
-        return 0
+
+    # ---- per-package migration (migrate.py) -----------------------------------
+    # Move every package whose move breaks nothing; hold the rest at the
+    # published version. --accept (and the bootstrap) take upstream as is.
+    held, out_dbs, published = [], dbs, parsed
+    if cur is not None and not a.accept:
+        old_dbs = {r: {name: st.get(f"{STATE}snapshots/{cur['id']}/{r}/{name}")
+                       for name in [x.format(r=r) for x in DB_FILES]} for r in REPOS}
+        missing = [f"{r}/{n}" for r in REPOS for n, d in old_dbs[r].items() if d is None]
+        if missing:
+            sys.exit(f"published snapshot {cur['id']} lacks {missing}")
+        old_parsed = {r: read_db(old_dbs[r][db_name(r)]) for r in REPOS}
+        choice, held = migrate.plan(old_parsed, parsed, log)
+        if held:
+            comp = ARCHES[ARCH]["db_ext"].rsplit(".", 1)[1]
+            out_dbs = {r: {} for r in REPOS}
+            for tmpl_name in DB_FILES:
+                merged = migrate.merge_raw(
+                    {r: read_db_raw(old_dbs[r][tmpl_name.format(r=r)]) for r in REPOS},
+                    {r: read_db_raw(dbs[r][tmpl_name.format(r=r)]) for r in REPOS}, choice)
+                for r in REPOS:
+                    out_dbs[r][tmpl_name.format(r=r)] = write_db(merged[r], comp)
+            published = {r: read_db(out_dbs[r][db_name(r)]) for r in REPOS}
+    bad_now = broken_keys(published)
+    # by (package, dependency) like migrate.plan: a package that changed repo
+    # with an old breakage is not new breakage
+    new_bad = sorted(x for x in bad_now - bad_before if not any(x[1:] == y[1:] for y in bad_before))
+    if new_bad and not a.accept and cur is not None:
+        # migrate.plan guarantees this cannot happen; refuse rather than trust it
+        for x in new_bad[:20]:
+            log("  MERGED SET BREAKS", "/".join(x[:2]), "needs", x[2])
+        sys.exit(f"merged set has {len(new_bad)} new unresolved deps; not publishing")
+
+    prev_since = {n: h["since"] for h in (cur or {}).get("held_units", []) for n in h["names"]}
+    for h in held:
+        h["since"] = min([prev_since[n] for n in h["names"] if n in prev_since] or [now()])
+    stale = [h for h in held if now_dt() - dt.datetime.fromisoformat(h["since"]) > dt.timedelta(days=a.stale_days)]
+    if held:
+        log(f"PARTIAL: {len(held)} units held at the published version:")
+        for h in held:
+            log("  hold", " ".join(h["names"]), "since", h["since"], "--", "; ".join(h["why"][:3]))
 
     # ---- packages -------------------------------------------------------------
     have = {k for r in REPOS for k in st.list(live_dir(r))}
     todo = []  # (repo, filename, sha256, size)
     for r in REPOS:
-        for f in parsed[r].values():
+        for f in published[r].values():
             fn = f["FILENAME"][0]
             if live_dir(r) + fn not in have:
                 todo.append((r, fn, f["SHA256SUM"][0], int(f["CSIZE"][0])))
@@ -338,13 +366,15 @@ def sync(a):
     # ---- databases ------------------------------------------------------------
     sid = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for r in REPOS:
-        for name, data in dbs[r].items():
+        for name, data in out_dbs[r].items():
             st.put(f"{STATE}snapshots/{sid}/{r}/{name}", data)
     publish_dbs(st, sid)
     state = {"id": sid, "time": now(), "upstream": tmpl.split("/{repo}")[0],
              "db_sha256": cand_hash, "unresolved": sorted(bad_now),
-             "packages": sum(len(p) for p in parsed.values()),
+             "published_db_sha256": {r: hashlib.sha256(out_dbs[r][db_name(r)]).hexdigest() for r in REPOS},
+             "packages": sum(len(p) for p in published.values()),
              "accepted_new_unresolved": new_bad if a.accept else [],
+             "held_units": held,
              "upstream_bad_files": upstream_bad}
     blob = json.dumps(state, indent=1).encode()
     st.put(f"{STATE}snapshots/{sid}/state.json", blob, ctype="application/json")
@@ -352,11 +382,25 @@ def sync(a):
     hist = json.loads(st.get(STATE + "history.json") or "[]")
     hist.append({"id": sid, "time": state["time"], "db_sha256": cand_hash})
     st.put(STATE + "history.json", json.dumps(hist, indent=1).encode(), ctype="application/json")
-    st.delete([STATE + "held.json"])
-    log("PUBLISHED snapshot", sid)
+    if held:
+        info = {"time": min(h["since"] for h in held), "partial": True, "snapshot": sid,
+                "units": held, "new_unresolved": upstream_new, "db_sha256": cand_hash}
+        st.put(STATE + "held.json", json.dumps(info, indent=1).encode(), ctype="application/json")
+    else:
+        st.delete([STATE + "held.json"])
+    log("PUBLISHED snapshot", sid, f"(partial: {len(held)} units held)" if held else "")
     summary(f"**Published** {ARCH} `{sid}` from {state['upstream']}: {len(todo)} new packages "
             f"({total / 1e9:.1f} GB), {state['packages']} total." +
-            (f" {len(upstream_bad)} files skipped: upstream serves a different build than its db lists." if upstream_bad else ""))
+            (f" {len(upstream_bad)} files skipped: upstream serves a different build than its db lists." if upstream_bad else "") +
+            (f"\n\n**{len(held)} units held** at the published version (their move would break something):\n\n" +
+             "\n".join(f"- `{' '.join(h['names'])}` since {h['since']}: " + "; ".join(h["why"][:3]) for h in held)
+             if held else ""))
+    if stale:
+        print(f"::error::{len(stale)} units held for over {a.stale_days} days: "
+              + ", ".join(h["names"][0] for h in stale) + f" (see {STATE}held.json)")
+        return 3
+    if held:
+        print(f"::warning::published with {len(held)} units held (see summary)")
     return 0
 
 
@@ -436,6 +480,10 @@ def summary(md):
             f.write(md + "\n")
 
 
+def now_dt():
+    return dt.datetime.now(dt.timezone.utc)
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
@@ -448,7 +496,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("sync")
     s.add_argument("--dry-run", action="store_true")
-    s.add_argument("--accept", action="store_true", help="publish despite new unresolved deps / bootstrap")
+    s.add_argument("--accept", action="store_true", help="publish upstream as is, new unresolved deps and all / bootstrap")
     s.add_argument("--max-new", type=int)
     s.add_argument("--stale-days", type=int, default=2)
     s.add_argument("--max-upstream-bad", type=int, default=50,
