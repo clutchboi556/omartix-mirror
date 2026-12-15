@@ -396,10 +396,12 @@ def sync(a):
              "\n".join(f"- `{' '.join(h['names'])}` since {h['since']}: " + "; ".join(h["why"][:3]) for h in held)
              if held else ""))
     if stale:
-        print(f"::error::{len(stale)} units held for over {a.stale_days} days: "
+        # A warning, not a failed run: the dashboard's mirror-held alert already
+        # reports long holds, and a red run here would sit on the same open CI
+        # alert a real sync failure (R2 key, upstream down) needs to raise.
+        print(f"::warning::{len(stale)} units held for over {a.stale_days} days: "
               + ", ".join(h["names"][0] for h in stale) + f" (see {STATE}held.json)")
-        return 3
-    if held:
+    elif held:
         print(f"::warning::published with {len(held)} units held (see summary)")
     return 0
 
