@@ -76,6 +76,27 @@ class Plan(unittest.TestCase):
         choice, held = plan(old, new)
         self.assertEqual(held, [])
 
+    def test_tie_moves_units_together(self):
+        # sndio 1.11 (libsndio.so=9) moved while mpv, which names sndio
+        # without libsndio.so=, was held at a build linked to libsndio.so.7
+        old = {"world": repo(
+            pkg("sndio", "1.10.0-1", provides=["libsndio.so=7-64"]),
+            pkg("mpv", "1:0.41.0-6", depends=["sndio", "libplacebo.so=360-64"]),
+            pkg("libplacebo", "7.360.1-7", provides=["libplacebo.so=360-64"]),
+            pkg("jellyfin-ffmpeg", "7-1", depends=["libplacebo.so=360-64"]))}
+        new = {"world": repo(
+            pkg("sndio", "1.11.0-1", provides=["libsndio.so=9-64"]),
+            pkg("mpv", "1:0.42.0-3", depends=["sndio", "libplacebo.so=387-64"]),
+            pkg("libplacebo", "7.387.0-1", provides=["libplacebo.so=387-64"]),
+            pkg("jellyfin-ffmpeg", "7-1", depends=["libplacebo.so=360-64"]))}
+        choice, _ = plan(old, new)
+        self.assertEqual(choice["sndio"], "new")  # the databases cannot tell
+        choice, held = plan(old, new, ties=[["sndio", "mpv"]])
+        self.assertEqual((choice["sndio"], choice["mpv"]), ("old", "old"))
+        new["world"]["jellyfin-ffmpeg"] = pkg("jellyfin-ffmpeg", "7-2", depends=["libplacebo.so=387-64"])
+        choice, held = plan(old, new, ties=[["sndio", "mpv"]])
+        self.assertEqual(held, [])
+
     def test_whole_transition_moves_once_complete(self):
         old = {"world": repo(
             pkg("protobuf", "36.1-1", provides=["libprotobuf.so=36.1.0-64"]),

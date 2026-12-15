@@ -21,12 +21,19 @@ ends with a set that breaks nothing the published one did not. Breakage
 upstream already had (a few dozen obscure packages) is compared by
 (package, dependency name) and carried as it is, as the old gate did.
 
-  * A changed unit also stays back while it depends, by plain name, on a
-    held package whose soname provides change: it was built against the new
-    library, so it moves with it. Sonames catch most transitions, but not
-    a library the package forgot to declare (Armtix ffmpeg 9.1 names libjxl
-    and libplacebo without libjxl.so=/libplacebo.so=, moved while both were
-    held, and published an ffmpeg that cannot link; 2026-12-15).
+  * A changed unit also stays back while it names, without a soname, a held
+    library whose soname changes: it was built against the new one. Sonames
+    catch most transitions, but not a library a package forgot to declare
+    (Armtix ffmpeg 9.1 names libjxl and libplacebo without libjxl.so= or
+    libplacebo.so=, moved while both were held, and published an ffmpeg
+    that cannot link; 2026-12-15).
+  * Ties (<state>ties.json, kept by hand) join units that must move together
+    for a link no database shows: sndio 1.11 moved without mpv 0.42 and
+    ffmpeg 9.1, whose held builds need libsndio.so.7 (2026-12-15). That
+    direction, a library moving ahead of packages built for its old soname,
+    cannot be told from the databases: some libraries' provides carry the
+    full version (woff2, poppler), and guessing from build dates held 83
+    units where 45 were needed.
 
 What it does not see: a runtime need the package does not declare at all,
 not even by name.
@@ -62,7 +69,7 @@ def _key(entries):
     return sorted((r, f["FILENAME"][0]) for r, f in (entries or {}).items())
 
 
-def plan(old, new, log=lambda *a: None):
+def plan(old, new, log=lambda *a: None, ties=()):
     """old: the published {repo: {name: fields}}; new: upstream's.
 
     Returns (choice, held):
@@ -78,6 +85,9 @@ def plan(old, new, log=lambda *a: None):
         for x, entries in side.items():
             for f in entries.values():
                 uf.union(x, "base:" + f.get("BASE", [x])[0])
+    for group in ties:
+        for x in group[1:]:
+            uf.union(x, group[0])
     unit = {x: uf.find(x) for x in names}
     members = {}
     for x in names:
@@ -100,22 +110,23 @@ def plan(old, new, log=lambda *a: None):
         return {p for f in (side.get(x) or {}).values() for p in f.get("PROVIDES", [])
                 if ".so" in parse_dep(p)[0]}
 
-    def coupled():
-        """(pkg, dep name): a moving package that names a held changed package."""
-        # only held packages whose sonames change: a held library at the same
-        # soname (harfbuzz 13.1 -> 13.2) does not tie what was built against it
-        held_pkgs = {x for x in changed if unit[x] in held and sonames(o, x) != sonames(n, x)}
+    def coupled(cur):
+        """[(unit to hold, why)]: moving packages that name a held library
+        without its soname, across a soname change of that library."""
         out = []
-        for x in sorted(names):
-            u = unit[x]
-            if u not in changed_units or u in held:
-                continue
-            for f in (n.get(x) or {}).values():
+        # a moving package that names a held library whose soname changes was
+        # built against the new library: it waits for it. Only soname changes:
+        # a held harfbuzz at the same soname does not tie what names it
+        held_libs = {x for x in changed if unit[x] in held and sonames(o, x) != sonames(n, x)}
+        for r in sorted(cur):
+            for x, f in sorted(cur[r].items()):
+                u = unit[x]
                 for d in f.get("DEPENDS", []):
                     dn, op, _v = parse_dep(d)
-                    # versioned and soname deps are the resolver's to judge
-                    if not op and dn in held_pkgs and unit[dn] != u:
-                        out.append((x, dn))
+                    if op or unit.get(dn, u) == u:
+                        continue  # versioned and soname deps are the resolver's
+                    if dn in held_libs and u in changed_units and u not in held:
+                        out.append((u, f"{x} built against {dn} (held)"))
         return out
 
     rounds = 0
@@ -124,11 +135,11 @@ def plan(old, new, log=lambda *a: None):
         cur = view()
         bad = sorted((r, p, d) for r, p, d in unresolved(cur) if (p, parse_dep(d)[0]) not in base_bad)
         if not bad:
-            tied = coupled()
+            tied = [(u, why) for u, why in coupled(cur) if u not in held or why not in held[u]]
             if not tied:
                 break
-            for x, dn in tied:
-                held.setdefault(unit[x], []).append(f"{x} built against {dn} (held)")
+            for u, why in tied:
+                held.setdefault(u, []).append(why)
             continue
         progress = False
         for _r, p, d in bad:

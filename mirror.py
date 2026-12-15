@@ -224,7 +224,7 @@ def sync(a):
     if cur is not None and not a.accept:
         old_dbs = snapshot_dbs(st, cur["id"])
         old_parsed = {r: read_db(old_dbs[r][db_name(r)]) for r in REPOS}
-        choice, held = migrate.plan(old_parsed, parsed, log)
+        choice, held = migrate.plan(old_parsed, parsed, log, load_ties(st))
         if held:
             comp = ARCHES[ARCH]["db_ext"].rsplit(".", 1)[1]
             out_dbs = {r: {} for r in REPOS}
@@ -411,6 +411,14 @@ def write_snapshot(st, out_dbs, state, upstream_new):
     return sid
 
 
+def load_ties(st):
+    """<state>ties.json: [[name, ...], ...] packages that move only together."""
+    ties = json.loads(st.get(STATE + "ties.json") or "[]")
+    for t in ties:
+        log("tie:", " ".join(t))
+    return ties
+
+
 def snapshot_dbs(st, sid):
     out = {r: {name: st.get(f"{STATE}snapshots/{sid}/{r}/{name}")
                for name in [x.format(r=r) for x in DB_FILES]} for r in REPOS}
@@ -437,7 +445,7 @@ def regate(a):
     base_dbs, cur_dbs = snapshot_dbs(st, a.base), snapshot_dbs(st, cur["id"])
     base_p = {r: read_db(base_dbs[r][db_name(r)]) for r in REPOS}
     cur_p = {r: read_db(cur_dbs[r][db_name(r)]) for r in REPOS}
-    choice, held = migrate.plan(base_p, {r: read_db(up_dbs[r][db_name(r)]) for r in REPOS}, log)
+    choice, held = migrate.plan(base_p, {r: read_db(up_dbs[r][db_name(r)]) for r in REPOS}, log, load_ties(st))
 
     comp = ARCHES[ARCH]["db_ext"].rsplit(".", 1)[1]
     out_dbs = {r: {} for r in REPOS}

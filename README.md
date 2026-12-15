@@ -73,6 +73,7 @@ in CI) and `pip install boto3`. Tests: `python -m unittest discover -s tests`. B
 artix/<repo>/os/<arch>/           live databases + packages (what pacman reads)
 state/current.json                x86_64: published snapshot, gate baseline
 state/held.json                   x86_64: package groups held at the published version, and why
+state/ties.json                   optional, by hand: [["sndio", "mpv", "ffmpeg"], ...] packages that only move together
 state/snapshots/<id>/             x86_64: databases + state of each snapshot (rollback)
 state/aarch64/...                 the same for aarch64
 ```
