@@ -21,9 +21,15 @@ ends with a set that breaks nothing the published one did not. Breakage
 upstream already had (a few dozen obscure packages) is compared by
 (package, dependency name) and carried as it is, as the old gate did.
 
-What it does not see: dependencies a package does not declare (a runtime
-need for a newer library with no versioned depend or soname provide).
-Artix/Arch packages declare sonames, which is what catches transitions.
+  * A changed unit also stays back while it depends, by plain name, on a
+    held package whose soname provides change: it was built against the new
+    library, so it moves with it. Sonames catch most transitions, but not
+    a library the package forgot to declare (Armtix ffmpeg 9.1 names libjxl
+    and libplacebo without libjxl.so=/libplacebo.so=, moved while both were
+    held, and published an ffmpeg that cannot link; 2026-12-15).
+
+What it does not see: a runtime need the package does not declare at all,
+not even by name.
 """
 from alpmdb import parse_dep, provider_index, satisfiers, unresolved
 
@@ -90,13 +96,40 @@ def plan(old, new, log=lambda *a: None):
                 out[r][x] = f
         return out
 
+    def sonames(side, x):
+        return {p for f in (side.get(x) or {}).values() for p in f.get("PROVIDES", [])
+                if ".so" in parse_dep(p)[0]}
+
+    def coupled():
+        """(pkg, dep name): a moving package that names a held changed package."""
+        # only held packages whose sonames change: a held library at the same
+        # soname (harfbuzz 13.1 -> 13.2) does not tie what was built against it
+        held_pkgs = {x for x in changed if unit[x] in held and sonames(o, x) != sonames(n, x)}
+        out = []
+        for x in sorted(names):
+            u = unit[x]
+            if u not in changed_units or u in held:
+                continue
+            for f in (n.get(x) or {}).values():
+                for d in f.get("DEPENDS", []):
+                    dn, op, _v = parse_dep(d)
+                    # versioned and soname deps are the resolver's to judge
+                    if not op and dn in held_pkgs and unit[dn] != u:
+                        out.append((x, dn))
+        return out
+
     rounds = 0
     while True:
         rounds += 1
         cur = view()
         bad = sorted((r, p, d) for r, p, d in unresolved(cur) if (p, parse_dep(d)[0]) not in base_bad)
         if not bad:
-            break
+            tied = coupled()
+            if not tied:
+                break
+            for x, dn in tied:
+                held.setdefault(unit[x], []).append(f"{x} built against {dn} (held)")
+            continue
         progress = False
         for _r, p, d in bad:
             why = f"{p} needs {d}"

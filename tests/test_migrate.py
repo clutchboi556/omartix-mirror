@@ -53,6 +53,29 @@ class Plan(unittest.TestCase):
         self.assertEqual({tuple(h["names"]) for h in held}, {("protobuf",), ("usbguard",)})
         self.assertFalse(unresolved(apply(old, new, choice)))
 
+    def test_undeclared_soname_moves_with_its_library(self):
+        # Armtix ffmpeg 9.1 named libjxl without libjxl.so=; libjxl 0.13 was
+        # held (old hyprgraphics needs libjxl.so=0.12), so ffmpeg must wait
+        old = {"world": repo(
+            pkg("libjxl", "0.12.0-1", provides=["libjxl.so=0.12-64"]),
+            pkg("hyprgraphics", "0.5.1-4", depends=["libjxl.so=0.12-64"]),
+            pkg("ffmpeg", "2:9.0.2-2", depends=["libjxl", "glibc"]),
+            pkg("glibc", "2.44-1"))}
+        new = {"world": repo(
+            pkg("libjxl", "0.13.0-1", provides=["libjxl.so=0.13-64"]),
+            pkg("hyprgraphics", "0.5.1-4", depends=["libjxl.so=0.12-64"]),
+            pkg("ffmpeg", "2:9.1-2", depends=["libjxl", "glibc"]),
+            pkg("glibc", "2.44-2"))}
+        choice, held = plan(old, new)
+        self.assertEqual(choice["libjxl"], "old")
+        self.assertEqual(choice["ffmpeg"], "old")
+        self.assertEqual(choice["glibc"], "new")
+        self.assertIn("ffmpeg built against libjxl (held)", [w for h in held for w in h["why"]])
+        # once libjxl can move, ffmpeg moves with it
+        new["world"]["hyprgraphics"] = pkg("hyprgraphics", "0.5.1-5", depends=["libjxl.so=0.13-64"])
+        choice, held = plan(old, new)
+        self.assertEqual(held, [])
+
     def test_whole_transition_moves_once_complete(self):
         old = {"world": repo(
             pkg("protobuf", "36.1-1", provides=["libprotobuf.so=36.1.0-64"]),

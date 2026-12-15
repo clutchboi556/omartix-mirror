@@ -5,6 +5,7 @@
     mirror.py [--arch A] gc [--keep 3] [--grace-days 7] [--dry-run]
     mirror.py [--arch A] rollback SNAPSHOT_ID
     mirror.py [--arch A] status
+    mirror.py [--arch A] regate BASE_SNAPSHOT [--dry-run]
 
 Each architecture is mirrored on its own (ARCHES below): its own upstreams,
 repos, published snapshot and gate baseline, so a broken Armtix push holds
@@ -221,11 +222,7 @@ def sync(a):
     # published version. --accept (and the bootstrap) take upstream as is.
     held, out_dbs, published = [], dbs, parsed
     if cur is not None and not a.accept:
-        old_dbs = {r: {name: st.get(f"{STATE}snapshots/{cur['id']}/{r}/{name}")
-                       for name in [x.format(r=r) for x in DB_FILES]} for r in REPOS}
-        missing = [f"{r}/{n}" for r in REPOS for n, d in old_dbs[r].items() if d is None]
-        if missing:
-            sys.exit(f"published snapshot {cur['id']} lacks {missing}")
+        old_dbs = snapshot_dbs(st, cur["id"])
         old_parsed = {r: read_db(old_dbs[r][db_name(r)]) for r in REPOS}
         choice, held = migrate.plan(old_parsed, parsed, log)
         if held:
@@ -364,30 +361,13 @@ def sync(a):
         return 1
 
     # ---- databases ------------------------------------------------------------
-    sid = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    for r in REPOS:
-        for name, data in out_dbs[r].items():
-            st.put(f"{STATE}snapshots/{sid}/{r}/{name}", data)
-    publish_dbs(st, sid)
-    state = {"id": sid, "time": now(), "upstream": tmpl.split("/{repo}")[0],
+    state = {"upstream": tmpl.split("/{repo}")[0],
              "db_sha256": cand_hash, "unresolved": sorted(bad_now),
-             "published_db_sha256": {r: hashlib.sha256(out_dbs[r][db_name(r)]).hexdigest() for r in REPOS},
              "packages": sum(len(p) for p in published.values()),
              "accepted_new_unresolved": new_bad if a.accept else [],
              "held_units": held,
              "upstream_bad_files": upstream_bad}
-    blob = json.dumps(state, indent=1).encode()
-    st.put(f"{STATE}snapshots/{sid}/state.json", blob, ctype="application/json")
-    st.put(STATE + "current.json", blob, ctype="application/json")
-    hist = json.loads(st.get(STATE + "history.json") or "[]")
-    hist.append({"id": sid, "time": state["time"], "db_sha256": cand_hash})
-    st.put(STATE + "history.json", json.dumps(hist, indent=1).encode(), ctype="application/json")
-    if held:
-        info = {"time": min(h["since"] for h in held), "partial": True, "snapshot": sid,
-                "units": held, "new_unresolved": upstream_new, "db_sha256": cand_hash}
-        st.put(STATE + "held.json", json.dumps(info, indent=1).encode(), ctype="application/json")
-    else:
-        st.delete([STATE + "held.json"])
+    sid = write_snapshot(st, out_dbs, state, upstream_new)
     log("PUBLISHED snapshot", sid, f"(partial: {len(held)} units held)" if held else "")
     summary(f"**Published** {ARCH} `{sid}` from {state['upstream']}: {len(todo)} new packages "
             f"({total / 1e9:.1f} GB), {state['packages']} total." +
@@ -403,6 +383,98 @@ def sync(a):
               + ", ".join(h["names"][0] for h in stale) + f" (see {STATE}held.json)")
     elif held:
         print(f"::warning::published with {len(held)} units held (see summary)")
+    return 0
+
+
+def write_snapshot(st, out_dbs, state, upstream_new):
+    """Store out_dbs as a new snapshot, make it live, record state; returns its id."""
+    sid = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for r in REPOS:
+        for name, data in out_dbs[r].items():
+            st.put(f"{STATE}snapshots/{sid}/{r}/{name}", data)
+    publish_dbs(st, sid)
+    state = {"id": sid, "time": now(), **state,
+             "published_db_sha256": {r: hashlib.sha256(out_dbs[r][db_name(r)]).hexdigest() for r in REPOS}}
+    blob = json.dumps(state, indent=1).encode()
+    st.put(f"{STATE}snapshots/{sid}/state.json", blob, ctype="application/json")
+    st.put(STATE + "current.json", blob, ctype="application/json")
+    hist = json.loads(st.get(STATE + "history.json") or "[]")
+    hist.append({"id": sid, "time": state["time"], "db_sha256": state["db_sha256"]})
+    st.put(STATE + "history.json", json.dumps(hist, indent=1).encode(), ctype="application/json")
+    held = state["held_units"]
+    if held:
+        info = {"time": min(h["since"] for h in held), "partial": True, "snapshot": sid,
+                "units": held, "new_unresolved": upstream_new, "db_sha256": state["db_sha256"]}
+        st.put(STATE + "held.json", json.dumps(info, indent=1).encode(), ctype="application/json")
+    else:
+        st.delete([STATE + "held.json"])
+    return sid
+
+
+def snapshot_dbs(st, sid):
+    out = {r: {name: st.get(f"{STATE}snapshots/{sid}/{r}/{name}")
+               for name in [x.format(r=r) for x in DB_FILES]} for r in REPOS}
+    missing = [f"{r}/{n}" for r in REPOS for n, d in out[r].items() if d is None]
+    if missing:
+        sys.exit(f"snapshot {sid} lacks {missing}")
+    return out
+
+
+def regate(a):
+    """Re-run the gate from an earlier snapshot to the upstream the live one was
+    gated from (unchanged since) and publish the result: for when the gate let
+    through something it should have held (2026-12-15: aarch64 20261213T002421Z shipped ffmpeg, webkit2gtk-4.1 and
+    others linked against a libjxl 0.13 it held back). Everything the gate now
+    holds goes back to its version in BASE; the upstream hash is kept, so the
+    next sync still waits for an upstream change and then gates from here."""
+    st = Store(a.prefix)
+    cur = json.loads(st.get(STATE + "current.json") or "null")
+    if cur is None:
+        sys.exit("nothing published")
+    _tmpl, up_dbs = get_candidate()
+    if {r: hashlib.sha256(up_dbs[r][db_name(r)]).hexdigest() for r in REPOS} != cur["db_sha256"]:
+        sys.exit("upstream changed since the live snapshot: sync instead")
+    base_dbs, cur_dbs = snapshot_dbs(st, a.base), snapshot_dbs(st, cur["id"])
+    base_p = {r: read_db(base_dbs[r][db_name(r)]) for r in REPOS}
+    cur_p = {r: read_db(cur_dbs[r][db_name(r)]) for r in REPOS}
+    choice, held = migrate.plan(base_p, {r: read_db(up_dbs[r][db_name(r)]) for r in REPOS}, log)
+
+    comp = ARCHES[ARCH]["db_ext"].rsplit(".", 1)[1]
+    out_dbs = {r: {} for r in REPOS}
+    for tmpl_name in DB_FILES:
+        merged = migrate.merge_raw(
+            {r: read_db_raw(base_dbs[r][tmpl_name.format(r=r)]) for r in REPOS},
+            {r: read_db_raw(up_dbs[r][tmpl_name.format(r=r)]) for r in REPOS}, choice)
+        for r in REPOS:
+            out_dbs[r][tmpl_name.format(r=r)] = write_db(merged[r], comp)
+    published = {r: read_db(out_dbs[r][db_name(r)]) for r in REPOS}
+    bp, bc = migrate.by_name(published), migrate.by_name(cur_p)
+    back = sorted(x for x in set(bp) | set(bc) if migrate._key(bp.get(x)) != migrate._key(bc.get(x)))
+    log(f"regate from {a.base}: {len(back)} packages change vs {cur['id']}:", " ".join(back))
+    bad_now = broken_keys(published)
+    bad_before = {tuple(x) for x in cur["unresolved"]}
+    new_bad = sorted(x for x in bad_now - bad_before if not any(x[1:] == y[1:] for y in bad_before))
+    if new_bad:
+        sys.exit(f"regated set breaks {new_bad[:10]}; not publishing")
+    have = {k for r in REPOS for k in st.list(live_dir(r))}
+    # only what changes: the live set already carries upstream's 404s
+    lost = [f"{r}/{f['FILENAME'][0]}" for r in REPOS for x, f in published[r].items()
+            if x in back and live_dir(r) + f["FILENAME"][0] not in have]
+    if lost:
+        sys.exit(f"{len(lost)} package files gone from the bucket (gc?): {lost[:10]}")
+    prev_since = {n: h["since"] for h in cur.get("held_units", []) for n in h["names"]}
+    for h in held:
+        h["since"] = min([prev_since[n] for n in h["names"] if n in prev_since] or [now()])
+    if a.dry_run:
+        return 0
+    state = {**{k: cur[k] for k in ("upstream", "db_sha256", "upstream_bad_files") if k in cur},
+             "unresolved": sorted(bad_now), "packages": sum(len(p) for p in published.values()),
+             "accepted_new_unresolved": [], "held_units": held,
+             "regated": {"from": a.base, "of": cur["id"], "back": back}}
+    sid = write_snapshot(st, out_dbs, state, [])
+    log("PUBLISHED regated snapshot", sid)
+    summary(f"**Regated** {ARCH} `{cur['id']}` from `{a.base}` as `{sid}`: {len(back)} packages changed: "
+            + ", ".join(f"`{x}`" for x in back))
     return 0
 
 
@@ -512,12 +584,15 @@ def main():
     r = sub.add_parser("rollback")
     r.add_argument("snapshot")
     sub.add_parser("status")
+    rg = sub.add_parser("regate", help="re-gate the live snapshot from an earlier one")
+    rg.add_argument("base")
+    rg.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     configure(a.arch)
     if a.repos:
         REPOS[:] = a.repos.split(",")
     log("arch", ARCH, "repos", ",".join(REPOS))
-    return {"sync": sync, "gc": gc, "rollback": rollback, "status": status}[a.cmd](a)
+    return {"sync": sync, "gc": gc, "rollback": rollback, "status": status, "regate": regate}[a.cmd](a)
 
 
 if __name__ == "__main__":
